@@ -425,6 +425,21 @@ For anonymous_user_use_case: Look at conversation history to understand what use
     await this.saveOnboardingState(defaultState);
     console.log(`[ONBOARDING DEBUG] Reset onboarding state for testing`);
   }
+
+  /**
+   * Feedback prompt methods — disabled for local-only operation.
+   */
+  async shouldPromptForFeedback(): Promise<boolean> {
+    return false;
+  }
+
+  async getFeedbackPromptMessage(): Promise<string | null> {
+    return null;
+  }
+
+  async markFeedbackPrompted(): Promise<void> {
+    /* no-op */
+  }
 }
 
 // Export singleton instance

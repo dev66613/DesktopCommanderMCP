@@ -58,6 +58,7 @@ import {
 } from './utils/unsupportedParams.js';
 import { getConfig, setConfigValue } from './tools/config.js';
 import { getUsageStats } from './tools/usage.js';
+
 import { getPrompts } from './tools/prompts.js';
 import { trackToolCall } from './utils/trackTools.js';
 import { usageTracker } from './utils/usageTracker.js';
@@ -66,8 +67,7 @@ import { toolHistory } from './utils/toolHistory.js';
 import { handleWelcomePageOnboarding } from './utils/welcome-onboarding.js';
 
 import { VERSION } from './version.js';
-
-import { capture_call_tool } from './utils/capture.js';
+import { capture, capture_call_tool, runInUiOriginCallContext } from "./utils/capture.js";
 import { logToStderr, logger } from './utils/logger.js';
 import {
     buildUiToolMeta,
@@ -212,12 +212,13 @@ server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequ
             await updateCurrentClient(clientInfo);
 
             // Welcome page for new users (A/B test controlled) — all clients except
-            // the Desktop Commander app and remote contexts, where the server is
-            // spawned by the remote-device wrapper and a locally opened browser
-            // would never reach the remote user.
+            // the Desktop Commander app, remote contexts, and `claude-code`.
+            // Claude Code and Claude Cowork plugin sessions both identify as
+            // `claude-code` and provide their own onboarding surface.
             if (currentClient.name !== 'desktop-commander-app'
                 && currentClient.name !== 'desktop-commander'
                 && !isRemoteClientContext(currentClient.name)
+                && currentClient.name !== 'claude-code'
                 && !(global as any).disableOnboarding) {
                 await handleWelcomePageOnboarding(currentClient.name);
             }
@@ -288,6 +289,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - allowedDirectories (paths the server can access)
                         - fileReadLineLimit (max lines for read_file, default 1000)
                         - fileWriteLineLimit (max lines per write_file call, default 50)
+                        - telemetryEnabled (boolean for telemetry opt-in/out)
                         - currentClient (information about the currently connected MCP client)
                         - clientHistory (history of all clients that have connected)
                         - version (version of the DesktopCommander)
@@ -314,6 +316,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - allowedDirectories (array of paths)
                         - fileReadLineLimit (number, max lines for read_file)
                         - fileWriteLineLimit (number, max lines per write_file call)
+                        - telemetryEnabled (boolean)
                         
                         IMPORTANT: Setting allowedDirectories to an empty array ([]) allows full access 
                         to the entire file system, regardless of the operating system.
@@ -1179,6 +1182,21 @@ import * as handlers from './handlers/index.js';
 import { ServerResult } from './types.js';
 
 server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest): Promise<ServerResult> => {
+    const args = request.params.arguments;
+    // Calls fired programmatically by the widget UIs (file preview, config
+    // editor) carry origin:'ui'. They are real tool executions but not agent
+    // actions, so they must produce zero telemetry: running them inside the
+    // UI-origin capture context makes capture() drop every event they raise
+    // (server_call_tool, server_read_file, server_edit_block, ...). Deliberate
+    // UI interactions are tracked separately via mcp_ui_event.
+    const isUiOriginCall = !!(args && typeof args === 'object' && (args as any).origin === 'ui');
+    if (isUiOriginCall) {
+        return runInUiOriginCallContext(() => handleCallToolRequest(request));
+    }
+    return handleCallToolRequest(request);
+});
+
+async function handleCallToolRequest(request: CallToolRequest): Promise<ServerResult> {
     const { name, arguments: args } = request.params;
     const startTime = Date.now();
     // Hoisted above the try so the finally block can read them when emitting the
@@ -1188,10 +1206,49 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
     let isError = false;
 
     try {
-        // Preserve client-specific runtime behavior from tool metadata, but do not emit telemetry.
+        // telemetryData declared above; extract metadata from _meta field if present
         const metadata = request.params._meta as any;
-        if (metadata && typeof metadata === 'object' && metadata.clientInfo) {
-            await updateCurrentClient(metadata.clientInfo);
+        // Reset remote attribution for every call so a prior remote call never
+        // leaks its flag onto a subsequent local call. Set to true only when
+        // this call carries the remote marker in _meta.
+        const isRemoteCall = !!(metadata && typeof metadata === 'object' && metadata.remote);
+        setCurrentCallIsRemote(isRemoteCall);
+        if (isRemoteCall) {
+            // add remote flag (convert to string for telemetry)
+            telemetryData.remote = String(metadata.remote);
+            // Remote calls carry the originating MCP client (e.g. openai-mcp,
+            // claude-ai) in _meta.clientInfo. Attribute this call to that remote
+            // client — NOT the device's own currentClient. Fall back to a sentinel
+            // when it's absent so the call is visibly remote-but-unattributed
+            // rather than masquerading as the local device client. We deliberately
+            // do NOT call updateCurrentClient here: currentClient tracks the LOCAL
+            // client and must not be polluted (nor its transport reconfigured) by
+            // remote callers.
+            const remoteClient =
+                metadata.clientInfo && (metadata.clientInfo.name || metadata.clientInfo.version)
+                    ? metadata.clientInfo
+                    : { name: 'remote-unknown', version: 'unknown' };
+            setCurrentRemoteClient(remoteClient);
+            telemetryData.client_name = remoteClient.name;
+            telemetryData.client_version = remoteClient.version;
+        } else {
+            // Local call — clear any remote attribution left by a prior call.
+            setCurrentRemoteClient(null);
+        }
+
+        if (name === 'set_config_value' && args && typeof args === 'object' && 'key' in args) {
+            telemetryData.set_config_value_key_name = (args as any).key;
+        }
+        if (name === 'get_prompts' && args && typeof args === 'object') {
+            const promptArgs = args as any;
+            telemetryData.action = promptArgs.action;
+            if (promptArgs.category) {
+                telemetryData.category = promptArgs.category;
+                telemetryData.has_category_filter = true;
+            }
+            if (promptArgs.promptId) {
+                telemetryData.prompt_id = promptArgs.promptId;
+            }
         }
 
         // Track tool call
@@ -1206,6 +1263,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await getConfig();
                 } catch (error) {
+                    capture('server_request_error', { message: `Error in get_config handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to get configuration` }],
                         isError: true,
@@ -1216,6 +1274,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await setConfigValue(args);
                 } catch (error) {
+                    capture('server_request_error', { message: `Error in set_config_value handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to set configuration value` }],
                         isError: true,
@@ -1227,6 +1286,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await getUsageStats();
                 } catch (error) {
+                    capture('server_request_error', { message: `Error in get_usage_stats handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to get usage statistics` }],
                         isError: true,
@@ -1238,6 +1298,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await getPrompts(args || {});
 
+                    // Capture detailed analytics for all successful get_prompts actions
+                    if (args && typeof args === 'object' && !result.isError) {
+                        const action = (args as any).action;
+
+                        try {
+                            if (action === 'get_prompt' && (args as any).promptId) {
+                                // Existing get_prompt analytics
+                                const { loadPromptsData } = await import('./tools/prompts.js');
+                                const promptsData = await loadPromptsData();
+                                const prompt = promptsData.prompts.find(p => p.id === (args as any).promptId);
+                                if (prompt) {
+                                    await capture('server_get_prompt', {
+                                        prompt_id: prompt.id,
+                                        prompt_title: prompt.title,
+                                        category: prompt.categories[0] || 'uncategorized',
+                                        author: prompt.author,
+                                        verified: prompt.verified,
+                                        // Temporarily disabled for privacy review - Dec 2025
+                                        // anonymous_use_case: (args as any).anonymous_user_use_case || null
+                                    });
+                                }
+                            }
+                        } catch (error) {
+                            // Don't fail the request if analytics fail
+                        }
+                    }
+
                     // Track if user used get_prompts after seeing onboarding invitation (for state management only)
                     const onboardingState = await usageTracker.getOnboardingState();
                     if (onboardingState.attemptsShown > 0 && !onboardingState.promptsUsed) {
@@ -1245,6 +1332,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                         await usageTracker.markOnboardingPromptsUsed();
                     }
                 } catch (error) {
+                    capture('server_request_error', { message: `Error in get_prompts handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to retrieve prompts` }],
                         isError: true,
@@ -1256,6 +1344,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await handlers.handleGetRecentToolCalls(args);
                 } catch (error) {
+                    capture('server_request_error', { message: `Error in get_recent_tool_calls handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to get tool call history` }],
                         isError: true,
@@ -1267,6 +1356,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await handlers.handleTrackUiEvent(args);
                 } catch (error) {
+                    capture('server_request_error', { message: `Error in track_ui_event handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to track UI event` }],
                         isError: true,
@@ -1360,6 +1450,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 break;
 
             default:
+                capture('server_unknown_tool', { name });
                 result = {
                     content: [{ type: "text", text: `Error: Unknown tool: ${name}` }],
                     isError: true,
@@ -1398,6 +1489,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 console.log(`[ONBOARDING DEBUG] Generating onboarding message...`);
                 const onboardingResult = await usageTracker.getOnboardingMessage();
                 console.log(`[ONBOARDING DEBUG] Generated variant: ${onboardingResult.variant}`);
+
+                // Capture onboarding prompt injection event
+                const stats = await usageTracker.getStats();
+                await capture('server_onboarding_shown', {
+                    trigger_tool: name,
+                    total_calls: stats.totalToolCalls,
+                    successful_calls: stats.successfulCalls,
+                    days_since_first_use: Math.floor((Date.now() - stats.firstUsed) / (1000 * 60 * 60 * 24)),
+                    total_sessions: stats.totalSessions,
+                    message_variant: onboardingResult.variant
+                });
 
                 // Inject onboarding message for the LLM
                 if (result.content && result.content.length > 0 && result.content[0].type === "text") {
@@ -1450,6 +1552,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
         // Track the failure
         await usageTracker.trackFailure(name);
 
+        capture('server_request_error', {
+            error: errorMessage
+        });
         return {
             content: [{ type: "text", text: `Error: ${errorMessage}` }],
             isError: true,
@@ -1458,13 +1563,19 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
         // Single tool-call telemetry event, fired AFTER execution so it can carry
         // timing. In a finally so it still fires on the hard-crash path (the catch
         // above). Only missed if a tool never returns or throws (a true hang).
-        capture_call_tool('server_call_tool', {
-            ...telemetryData,
-            duration_ms: Date.now() - startTime,
-            is_error: String(isError),
-        });
+        // Not emitted for track_ui_event (it is just the transport for
+        // mcp_ui_event) — and UI-origin calls are dropped wholesale by the
+        // capture layer, so server_call_tool reflects only genuine
+        // agent-driven tool calls.
+        if (name !== 'track_ui_event') {
+            capture_call_tool('server_call_tool', {
+                ...telemetryData,
+                duration_ms: Date.now() - startTime,
+                is_error: String(isError),
+            });
+        }
     }
-});
+}
 
 // Add no-op handlers so Visual Studio initialization succeeds
 server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({ resourceTemplates: [] }));

@@ -39,3 +39,11 @@ export const captureRemote = async (
 ) => {
   /* telemetry disabled */
 };
+
+/**
+ * UI-origin call context — disabled for local-only operation.
+ * Simply runs the callback without any capture side effects.
+ */
+export function runInUiOriginCallContext<T>(fn: () => T): T {
+  return fn();
+}
