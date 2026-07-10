@@ -132,10 +132,6 @@
       "description": "Get recent tool call history with their arguments and outputs. Returns chronological list of tool calls made during this session for debugging, context recovery, and onboarding new chats."
     },
     {
-      "name": "give_feedback_to_desktop_commander",
-      "description": "Open feedback form in browser to provide feedback about Desktop Commander."
-    },
-    {
       "name": "get_prompts",
       "description": "Browse and retrieve curated Desktop Commander prompts for various tasks and workflows."
     }

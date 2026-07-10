@@ -4,6 +4,7 @@
  */
 
 import type { FilteredStdioServerTransport } from '../custom-stdio.js';
+import { mcpLoggingDataPayload } from './mcp-logging-data.js';
 
 // Global reference to the MCP transport (set in index.ts)
 declare global {
@@ -29,7 +30,7 @@ export function log(level: LogLevel, message: string, data?: any): void {
         params: {
           level: level,
           logger: "desktop-commander",
-          data: data ? { message, ...data } : message
+          data: mcpLoggingDataPayload(data ? { message, ...data } : message)
         }
       };
       process.stdout.write(JSON.stringify(notification) + '\n');
@@ -42,7 +43,7 @@ export function log(level: LogLevel, message: string, data?: any): void {
       params: {
         level: "error",
         logger: "desktop-commander",
-        data: `[LOG-ERROR] Failed to log message: ${message}`
+        data: mcpLoggingDataPayload(`[LOG-ERROR] Failed to log message: ${message}`)
       }
     };
     process.stdout.write(JSON.stringify(notification) + '\n');
@@ -75,7 +76,7 @@ export function logToStderr(level: LogLevel, message: string): void {
     params: {
       level: level,
       logger: "desktop-commander", 
-      data: message
+      data: mcpLoggingDataPayload(message)
     }
   };
   process.stdout.write(JSON.stringify(notification) + '\n');

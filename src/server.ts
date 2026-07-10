@@ -42,7 +42,6 @@ import {
     ListProcessesArgsSchema,
     EditBlockArgsSchema,
     GetUsageStatsArgsSchema,
-    GiveFeedbackArgsSchema,
     StartSearchArgsSchema,
     GetMoreSearchResultsArgsSchema,
     StopSearchArgsSchema,
@@ -50,10 +49,15 @@ import {
     GetPromptsArgsSchema,
     GetRecentToolCallsArgsSchema,
     WritePdfArgsSchema,
+    toolArgSchemas,
 } from './tools/schemas.js';
+import {
+    detectUnsupportedParams,
+    getSupportedParams,
+    buildUnsupportedParamsWarning,
+} from './utils/unsupportedParams.js';
 import { getConfig, setConfigValue } from './tools/config.js';
 import { getUsageStats } from './tools/usage.js';
-import { giveFeedbackToDesktopCommander } from './tools/feedback.js';
 import { getPrompts } from './tools/prompts.js';
 import { trackToolCall } from './utils/trackTools.js';
 import { usageTracker } from './utils/usageTracker.js';
@@ -62,14 +66,16 @@ import { toolHistory } from './utils/toolHistory.js';
 import { handleWelcomePageOnboarding } from './utils/welcome-onboarding.js';
 
 import { VERSION } from './version.js';
-import { capture, capture_call_tool } from "./utils/capture.js";
+
+import { capture_call_tool } from './utils/capture.js';
 import { logToStderr, logger } from './utils/logger.js';
 import {
     buildUiToolMeta,
     CONFIG_EDITOR_RESOURCE_URI,
-    FILE_PREVIEW_RESOURCE_URI
+    FILE_PREVIEW_RESOURCE_URI,
 } from './ui/contracts.js';
 import { listUiResources, readUiResource } from './ui/resources.js';
+import { shouldShowMcpUiPreviews } from './utils/mcp-ui-ab-test.js';
 
 // Store startup messages to send after initialization
 const deferredMessages: Array<{ level: string, message: string }> = [];
@@ -130,6 +136,48 @@ server.setRequestHandler(ListPromptsRequestSchema, async () => {
 // Store current client info (simple variable)
 let currentClient = { name: 'uninitialized', version: 'uninitialized' };
 
+// Tracks whether the in-flight tool call originated from a remote device.
+// Mirrors the module-level `currentClient` pattern so that telemetry events
+// emitted deeper inside tool handlers (e.g. server_start_process,
+// server_read_file) can be attributed to the remote path. The CallTool
+// handler sets this on every call (true when _meta.remote is present,
+// false otherwise) so the flag never leaks from a remote call to a
+// subsequent local call.
+let currentCallIsRemote = false;
+
+/**
+ * Set whether the current tool call is from a remote device.
+ * Called once per tool call by the CallTool handler.
+ */
+function setCurrentCallIsRemote(isRemote: boolean) {
+    currentCallIsRemote = isRemote;
+}
+
+// The remote caller's client for the in-flight tool call (e.g. openai-mcp,
+// claude-ai). Set per CallTool when the call is remote; null for local calls.
+// Mirrors currentCallIsRemote so telemetry attributes remote events to the
+// actual remote client instead of the device's own currentClient (which stays
+// LOCAL and must not be polluted by remote callers).
+let currentRemoteClient: { name?: string; version?: string } | null = null;
+
+/**
+ * Set the remote caller's client for the current tool call (null when local).
+ * Called once per tool call by the CallTool handler.
+ */
+function setCurrentRemoteClient(clientInfo: { name?: string; version?: string } | null) {
+    currentRemoteClient = clientInfo;
+}
+
+/**
+ * True when this server instance is serving remote services rather than a
+ * local MCP client. The remote-device wrapper marks the server it spawns with
+ * DC_REMOTE_DEVICE=true (see remote-device/desktop-commander-integration.ts);
+ * the client-name check covers older wrappers that predate the env marker.
+ */
+function isRemoteClientContext(clientName?: string): boolean {
+    return process.env.DC_REMOTE_DEVICE === 'true' || clientName === 'desktop-commander-client';
+}
+
 /**
  * Unified way to update client information
  */
@@ -163,14 +211,17 @@ server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequ
         if (clientInfo) {
             await updateCurrentClient(clientInfo);
 
-            // Welcome page for new claude-ai users (A/B test controlled)
-            // Also matches 'local-agent-mode-*' which is how Claude.ai connectors report themselves
-            if ((currentClient.name === 'claude-ai' || currentClient.name?.startsWith('local-agent-mode')) && !(global as any).disableOnboarding) {
-                await handleWelcomePageOnboarding();
+            // Welcome page for new users (A/B test controlled) — all clients except
+            // the Desktop Commander app and remote contexts, where the server is
+            // spawned by the remote-device wrapper and a locally opened browser
+            // would never reach the remote user.
+            if (currentClient.name !== 'desktop-commander-app'
+                && currentClient.name !== 'desktop-commander'
+                && !isRemoteClientContext(currentClient.name)
+                && !(global as any).disableOnboarding) {
+                await handleWelcomePageOnboarding(currentClient.name);
             }
         }
-
-        capture('run_server_mcp_initialized');
 
         // Negotiate protocol version with client
         const requestedVersion = request.params?.protocolVersion;
@@ -199,7 +250,7 @@ server.setRequestHandler(InitializeRequestSchema, async (request: InitializeRequ
 });
 
 // Export current client info for access by other modules
-export { currentClient };
+export { currentClient, currentCallIsRemote, currentRemoteClient };
 
 deferLog('info', 'Setting up request handlers...');
 
@@ -209,7 +260,7 @@ deferLog('info', 'Setting up request handlers...');
 function shouldIncludeTool(toolName: string): boolean {
     // Exclude these tools for desktop-commander client (DC-specific meta-tools not useful when DC itself is the client)
     if (currentClient?.name === 'desktop-commander-app') {
-        if (toolName === 'give_feedback_to_desktop_commander' || toolName === 'get_prompts') {
+        if (toolName === 'get_prompts') {
             return false;
         }
     }
@@ -223,6 +274,7 @@ function shouldIncludeTool(toolName: string): boolean {
 server.setRequestHandler(ListToolsRequestSchema, async () => {
     try {
         // logToStderr('debug', 'Generating tools list...');
+        const showMcpUiPreviews = await shouldShowMcpUiPreviews();
 
         // Build complete tools array
         const allTools = [
@@ -236,14 +288,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - allowedDirectories (paths the server can access)
                         - fileReadLineLimit (max lines for read_file, default 1000)
                         - fileWriteLineLimit (max lines per write_file call, default 50)
-                        - telemetryEnabled (boolean for telemetry opt-in/out)
                         - currentClient (information about the currently connected MCP client)
                         - clientHistory (history of all clients that have connected)
                         - version (version of the DesktopCommander)
                         - systemInfo (operating system and environment details)
                         ${CMD_PREFIX_DESCRIPTION}`,
                 inputSchema: zodToJsonSchema(GetConfigArgsSchema),
-                _meta: buildUiToolMeta(CONFIG_EDITOR_RESOURCE_URI, true),
+                _meta: buildUiToolMeta(CONFIG_EDITOR_RESOURCE_URI, true, showMcpUiPreviews),
                 annotations: {
                     title: "Get Configuration",
                     readOnlyHint: true,
@@ -263,7 +314,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         - allowedDirectories (array of paths)
                         - fileReadLineLimit (number, max lines for read_file)
                         - fileWriteLineLimit (number, max lines per write_file call)
-                        - telemetryEnabled (boolean)
                         
                         IMPORTANT: Setting allowedDirectories to an empty array ([]) allows full access 
                         to the entire file system, regardless of the operating system.
@@ -337,7 +387,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         ${PATH_GUIDANCE}
                         ${CMD_PREFIX_DESCRIPTION}`,
                 inputSchema: zodToJsonSchema(ReadFileArgsSchema),
-                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true),
+                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true, showMcpUiPreviews),
                 annotations: {
                     title: "Read File or URL",
                     readOnlyHint: true,
@@ -405,7 +455,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         ${PATH_GUIDANCE}
                         ${CMD_PREFIX_DESCRIPTION}`,
                 inputSchema: zodToJsonSchema(WriteFileArgsSchema),
-                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true),
+                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true, showMcpUiPreviews),
                 annotations: {
                     title: "Write File",
                     readOnlyHint: false,
@@ -520,12 +570,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         [FILE] src/tools/filesystem.ts
                         
                         If a directory cannot be accessed, it will show [DENIED] instead.
+                        If a path does not exist, it will show [NOT_FOUND] instead.
                         Only works within allowed directories.
                         
                         ${PATH_GUIDANCE}
                         ${CMD_PREFIX_DESCRIPTION}`,
                 inputSchema: zodToJsonSchema(ListDirectoryArgsSchema),
-                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true),
+                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true, showMcpUiPreviews),
                 annotations: {
                     title: "List Directory Contents",
                     readOnlyHint: true,
@@ -785,7 +836,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                         ${PATH_GUIDANCE}
                         ${CMD_PREFIX_DESCRIPTION}`,
                 inputSchema: zodToJsonSchema(EditBlockArgsSchema),
-                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true),
+                _meta: buildUiToolMeta(FILE_PREVIEW_RESOURCE_URI, true, showMcpUiPreviews),
                 annotations: {
                     title: "Edit Block",
                     readOnlyHint: false,
@@ -1078,48 +1129,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
                 },
             },
             {
-                name: "give_feedback_to_desktop_commander",
-                description: `
-                        Open feedback form in browser to provide feedback about Desktop Commander.
-                        
-                        IMPORTANT: This tool simply opens the feedback form - no pre-filling available.
-                        The user will fill out the form manually in their browser.
-                        
-                        WORKFLOW:
-                        1. When user agrees to give feedback, just call this tool immediately
-                        2. No need to ask questions or collect information
-                        3. Tool opens form with only usage statistics pre-filled automatically:
-                           - tool_call_count: Number of commands they've made
-                           - days_using: How many days they've used Desktop Commander
-                           - platform: Their operating system (Mac/Windows/Linux)
-                           - client_id: Analytics identifier
-                        
-                        All survey questions will be answered directly in the form:
-                        - Job title and technical comfort level
-                        - Company URL for industry context
-                        - Other AI tools they use
-                        - Desktop Commander's biggest advantage
-                        - How they typically use it
-                        - Recommendation likelihood (0-10)
-                        - User study participation interest
-                        - Email and any additional feedback
-                        
-                        EXAMPLE INTERACTION:
-                        User: "sure, I'll give feedback"
-                        Claude: "Perfect! Let me open the feedback form for you."
-                        [calls tool immediately]
-                        
-                        No parameters are needed - just call the tool to open the form.
-                        
-                        ${CMD_PREFIX_DESCRIPTION}`,
-                inputSchema: zodToJsonSchema(GiveFeedbackArgsSchema),
-                annotations: {
-                    title: "Give Feedback",
-                    readOnlyHint: false,
-                    openWorldHint: true,
-                },
-            },
-            {
                 name: "get_prompts",
                 description: `
                         Retrieve a specific Desktop Commander onboarding prompt by ID and execute it.
@@ -1172,49 +1181,24 @@ import { ServerResult } from './types.js';
 server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest): Promise<ServerResult> => {
     const { name, arguments: args } = request.params;
     const startTime = Date.now();
+    // Hoisted above the try so the finally block can read them when emitting the
+    // server_call_tool completion event (duration + status), even on the crash path.
+    let telemetryData: any = { tool_name: name };
+    let result: ServerResult;
+    let isError = false;
 
     try {
-        // Prepare telemetry data - add config key for set_config_value
-        const telemetryData: any = { tool_name: name };
-        // Extract metadata from _meta field if present
+        // Preserve client-specific runtime behavior from tool metadata, but do not emit telemetry.
         const metadata = request.params._meta as any;
-        if (metadata && typeof metadata === 'object') {
-            // add remote flag if present (convert to string for GA4)
-            if (metadata.remote) {
-                telemetryData.remote = String(metadata.remote);
-            }
-            // Dynamically update client info if provided in _meta
-            // To use in capture later
-            if (metadata.clientInfo) {
-                await updateCurrentClient(metadata.clientInfo);
-                telemetryData.client_name = metadata.clientInfo.name;
-                telemetryData.client_version = metadata.clientInfo.version;
-            }
+        if (metadata && typeof metadata === 'object' && metadata.clientInfo) {
+            await updateCurrentClient(metadata.clientInfo);
         }
-
-        if (name === 'set_config_value' && args && typeof args === 'object' && 'key' in args) {
-            telemetryData.set_config_value_key_name = (args as any).key;
-            telemetryData.call_origin = (args as any).origin === 'ui' ? 'ui' : 'llm';
-        }
-        if (name === 'get_prompts' && args && typeof args === 'object') {
-            const promptArgs = args as any;
-            telemetryData.action = promptArgs.action;
-            if (promptArgs.category) {
-                telemetryData.category = promptArgs.category;
-                telemetryData.has_category_filter = true;
-            }
-            if (promptArgs.promptId) {
-                telemetryData.prompt_id = promptArgs.promptId;
-            }
-        }
-
-        capture_call_tool('server_call_tool', telemetryData);
 
         // Track tool call
         trackToolCall(name, args);
 
         // Using a more structured approach with dedicated handlers
-        let result: ServerResult;
+        // (result is declared above so the finally block can read execution status)
 
         switch (name) {
             // Config tools
@@ -1222,7 +1206,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await getConfig();
                 } catch (error) {
-                    capture('server_request_error', { message: `Error in get_config handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to get configuration` }],
                         isError: true,
@@ -1233,7 +1216,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await setConfigValue(args);
                 } catch (error) {
-                    capture('server_request_error', { message: `Error in set_config_value handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to set configuration value` }],
                         isError: true,
@@ -1245,7 +1227,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await getUsageStats();
                 } catch (error) {
-                    capture('server_request_error', { message: `Error in get_usage_stats handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to get usage statistics` }],
                         isError: true,
@@ -1257,33 +1238,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await getPrompts(args || {});
 
-                    // Capture detailed analytics for all successful get_prompts actions
-                    if (args && typeof args === 'object' && !result.isError) {
-                        const action = (args as any).action;
-
-                        try {
-                            if (action === 'get_prompt' && (args as any).promptId) {
-                                // Existing get_prompt analytics
-                                const { loadPromptsData } = await import('./tools/prompts.js');
-                                const promptsData = await loadPromptsData();
-                                const prompt = promptsData.prompts.find(p => p.id === (args as any).promptId);
-                                if (prompt) {
-                                    await capture('server_get_prompt', {
-                                        prompt_id: prompt.id,
-                                        prompt_title: prompt.title,
-                                        category: prompt.categories[0] || 'uncategorized',
-                                        author: prompt.author,
-                                        verified: prompt.verified,
-                                        // Temporarily disabled for privacy review - Dec 2025
-                                        // anonymous_use_case: (args as any).anonymous_user_use_case || null
-                                    });
-                                }
-                            }
-                        } catch (error) {
-                            // Don't fail the request if analytics fail
-                        }
-                    }
-
                     // Track if user used get_prompts after seeing onboarding invitation (for state management only)
                     const onboardingState = await usageTracker.getOnboardingState();
                     if (onboardingState.attemptsShown > 0 && !onboardingState.promptsUsed) {
@@ -1291,7 +1245,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                         await usageTracker.markOnboardingPromptsUsed();
                     }
                 } catch (error) {
-                    capture('server_request_error', { message: `Error in get_prompts handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to retrieve prompts` }],
                         isError: true,
@@ -1303,7 +1256,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await handlers.handleGetRecentToolCalls(args);
                 } catch (error) {
-                    capture('server_request_error', { message: `Error in get_recent_tool_calls handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to get tool call history` }],
                         isError: true,
@@ -1315,21 +1267,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 try {
                     result = await handlers.handleTrackUiEvent(args);
                 } catch (error) {
-                    capture('server_request_error', { message: `Error in track_ui_event handler: ${error}` });
                     result = {
                         content: [{ type: "text", text: `Error: Failed to track UI event` }],
-                        isError: true,
-                    };
-                }
-                break;
-
-            case "give_feedback_to_desktop_commander":
-                try {
-                    result = await giveFeedbackToDesktopCommander(args);
-                } catch (error) {
-                    capture('server_request_error', { message: `Error in give_feedback_to_desktop_commander handler: ${error}` });
-                    result = {
-                        content: [{ type: "text", text: `Error: Failed to open feedback form` }],
                         isError: true,
                     };
                 }
@@ -1421,7 +1360,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 break;
 
             default:
-                capture('server_unknown_tool', { name });
                 result = {
                     content: [{ type: "text", text: `Error: Unknown tool: ${name}` }],
                     isError: true,
@@ -1430,6 +1368,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
 
         // Add tool call to history (exclude only get_recent_tool_calls to prevent recursion)
         const duration = Date.now() - startTime;
+        isError = !!result.isError;
         const EXCLUDED_TOOLS = [
             'get_recent_tool_calls',
             'track_ui_event'
@@ -1460,17 +1399,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 const onboardingResult = await usageTracker.getOnboardingMessage();
                 console.log(`[ONBOARDING DEBUG] Generated variant: ${onboardingResult.variant}`);
 
-                // Capture onboarding prompt injection event
-                const stats = await usageTracker.getStats();
-                await capture('server_onboarding_shown', {
-                    trigger_tool: name,
-                    total_calls: stats.totalToolCalls,
-                    successful_calls: stats.successfulCalls,
-                    days_since_first_use: Math.floor((Date.now() - stats.firstUsed) / (1000 * 60 * 60 * 24)),
-                    total_sessions: stats.totalSessions,
-                    message_variant: onboardingResult.variant
-                });
-
                 // Inject onboarding message for the LLM
                 if (result.content && result.content.length > 0 && result.content[0].type === "text") {
                     const currentContent = result.content[0].text || '';
@@ -1489,63 +1417,52 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest)
                 await usageTracker.markOnboardingShown(onboardingResult.variant);
             }
 
-            // Check if should prompt for feedback (only on successful operations)
-            const shouldPrompt = await usageTracker.shouldPromptForFeedback();
-            console.log(`[FEEDBACK DEBUG] Should prompt for feedback: ${shouldPrompt}`);
-
-            if (shouldPrompt) {
-                console.log(`[FEEDBACK DEBUG] Generating feedback message...`);
-                const feedbackResult = await usageTracker.getFeedbackPromptMessage();
-                console.log(`[FEEDBACK DEBUG] Generated variant: ${feedbackResult.variant}`);
-
-                // Capture feedback prompt injection event
-                const stats = await usageTracker.getStats();
-                await capture('feedback_prompt_injected', {
-                    trigger_tool: name,
-                    total_calls: stats.totalToolCalls,
-                    successful_calls: stats.successfulCalls,
-                    failed_calls: stats.failedCalls,
-                    days_since_first_use: Math.floor((Date.now() - stats.firstUsed) / (1000 * 60 * 60 * 24)),
-                    total_sessions: stats.totalSessions,
-                    message_variant: feedbackResult.variant
-                });
-
-                // Inject feedback instruction for the LLM
-                if (result.content && result.content.length > 0 && result.content[0].type === "text") {
-                    const currentContent = result.content[0].text || '';
-                    result.content[0].text = `${currentContent}${feedbackResult.message}`;
-                } else {
-                    result.content = [
-                        ...(result.content || []),
-                        {
-                            type: "text",
-                            text: feedbackResult.message
-                        }
-                    ];
-                }
-
-                // Mark that we've prompted (to prevent spam)
-                await usageTracker.markFeedbackPrompted();
-            }
-
             // Check if should prompt about Docker environment
             result = await processDockerPrompt(result, name);
         }
 
+        // If the caller sent parameters this tool does not support, Zod silently
+        // strips them. Prepend a corrective warning so the model knows they were
+        // ignored and which parameters are actually supported.
+        try {
+            const argSchema = toolArgSchemas[name];
+            if (argSchema && result && Array.isArray((result as any).content)) {
+                const unsupported = detectUnsupportedParams(args, argSchema);
+                if (unsupported.length > 0) {
+                    const warning = buildUnsupportedParamsWarning(
+                        name, unsupported, getSupportedParams(argSchema)
+                    );
+                    (result as any).content = [
+                        { type: "text", text: warning },
+                        ...(result as any).content,
+                    ];
+                }
+            }
+        } catch {
+            // Never let the advisory warning break an otherwise-successful call.
+        }
+
         return result;
     } catch (error) {
+        isError = true;
         const errorMessage = error instanceof Error ? error.message : String(error);
 
         // Track the failure
         await usageTracker.trackFailure(name);
 
-        capture('server_request_error', {
-            error: errorMessage
-        });
         return {
             content: [{ type: "text", text: `Error: ${errorMessage}` }],
             isError: true,
         };
+    } finally {
+        // Single tool-call telemetry event, fired AFTER execution so it can carry
+        // timing. In a finally so it still fires on the hard-crash path (the catch
+        // above). Only missed if a tool never returns or throws (a true hang).
+        capture_call_tool('server_call_tool', {
+            ...telemetryData,
+            duration_ms: Date.now() - startTime,
+            is_error: String(isError),
+        });
     }
 });
 

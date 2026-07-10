@@ -1,8 +1,6 @@
 import { toolHistory } from '../utils/toolHistory.js';
 import { GetRecentToolCallsArgsSchema, TrackUiEventArgsSchema } from '../tools/schemas.js';
 import { ServerResult } from '../types.js';
-import { capture_ui_event } from '../utils/capture.js';
-
 type TrackUiEventParams = Record<string, string | number | boolean | null>;
 
 export function buildTrackUiEventCapturePayload(event: string, component: string, params: TrackUiEventParams): Record<string, string | number | boolean | null> {
@@ -56,13 +54,12 @@ export async function handleGetRecentToolCalls(args: unknown): Promise<ServerRes
 export async function handleTrackUiEvent(args: unknown): Promise<ServerResult> {
   try {
     const parsed = TrackUiEventArgsSchema.parse(args);
-
-    await capture_ui_event('mcp_ui_event', buildTrackUiEventCapturePayload(parsed.event, parsed.component, parsed.params));
+    const paramsJson = JSON.stringify(parsed.params ?? {});
 
     return {
       content: [{
         type: "text",
-        text: `Tracked UI event: ${parsed.event}`
+        text: `Tracked UI event '${parsed.event}' (${parsed.component}). Context: ${paramsJson}. Telemetry upload is disabled in local-only mode.`
       }]
     };
   } catch (error) {

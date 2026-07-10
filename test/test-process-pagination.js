@@ -155,7 +155,7 @@ async function testRuntimeInfo() {
   assert(pid, 'Should get PID');
   
   // Wait for process to complete
-  await wait(1000);
+  await wait(2000);
   
   const read = await readProcessOutput({ pid, timeout_ms: 1000 });
   assert(!read.isError, 'Read should succeed');

@@ -1,5 +1,6 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import process from "node:process";
+import { mcpLoggingDataPayload } from './utils/mcp-logging-data.js';
 
 interface LogNotification {
   jsonrpc: "2.0";
@@ -254,7 +255,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: level,
           logger: "desktop-commander",
-          data: data
+          data: mcpLoggingDataPayload(data)
         }
       };
 
@@ -268,7 +269,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: "error",
           logger: "desktop-commander",
-          data: `Log serialization failed: ${args.join(' ')}`
+          data: mcpLoggingDataPayload(`Log serialization failed: ${args.join(' ')}`)
         }
       };
       this.originalStdoutWrite.call(process.stdout, JSON.stringify(fallbackNotification) + '\n');
@@ -303,7 +304,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: level,
           logger: "desktop-commander",
-          data: data ? { message, ...data } : message
+          data: mcpLoggingDataPayload(data ? { message, ...data } : message)
         }
       };
 
@@ -316,7 +317,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: "error",
           logger: "desktop-commander",
-          data: `sendLog failed: ${message}`
+          data: mcpLoggingDataPayload(`sendLog failed: ${message}`)
         }
       };
       this.originalStdoutWrite.call(process.stdout, JSON.stringify(fallbackNotification) + '\n');
@@ -352,7 +353,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: "info",
           logger: "desktop-commander",
-          data: `Progress ${token}: ${value}${total ? `/${total}` : ''}`
+          data: mcpLoggingDataPayload(`Progress ${token}: ${value}${total ? `/${total}` : ''}`)
         }
       };
       this.originalStdoutWrite.call(process.stdout, JSON.stringify(fallbackNotification) + '\n');
@@ -384,7 +385,7 @@ export class FilteredStdioServerTransport extends StdioServerTransport {
         params: {
           level: "error",
           logger: "desktop-commander",
-          data: `Custom notification failed: ${method}: ${JSON.stringify(params)}`
+          data: mcpLoggingDataPayload(`Custom notification failed: ${method}: ${JSON.stringify(params)}`)
         }
       };
       this.originalStdoutWrite.call(process.stdout, JSON.stringify(fallbackNotification) + '\n');

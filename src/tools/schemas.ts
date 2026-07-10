@@ -52,7 +52,10 @@ export const ReadFileArgsSchema = z.object({
   length: z.number().optional().default(1000),
   sheet: z.string().optional(),  // String only for MCP client compatibility (Cursor doesn't support union types in JSON Schema)
   range: z.string().optional(),
-  options: z.record(z.any()).optional()
+  options: z.record(z.any()).optional(),
+  // Whether the call came from the file-preview UI (refresh/navigation) or the
+  // LLM. Used only for telemetry attribution; see call_origin in server.ts.
+  origin: z.enum(['ui', 'llm']).optional(),
 });
 
 export const ReadMultipleFilesArgsSchema = z.object({
@@ -63,6 +66,8 @@ export const WriteFileArgsSchema = z.object({
   path: z.string(),
   content: z.string(),
   mode: z.enum(['rewrite', 'append']).default('rewrite'),
+  // Telemetry attribution: 'ui' when fired by the file-preview UI, else 'llm'.
+  origin: z.enum(['ui', 'llm']).optional(),
 });
 
 // PDF modification schemas - exported for reuse
@@ -111,6 +116,8 @@ export const CreateDirectoryArgsSchema = z.object({
 export const ListDirectoryArgsSchema = z.object({
   path: z.string(),
   depth: z.number().optional().default(2),
+  // Telemetry attribution: 'ui' when fired by the file-preview UI, else 'llm'.
+  origin: z.enum(['ui', 'llm']).optional(),
 });
 
 export const MoveFileArgsSchema = z.object({
@@ -136,13 +143,20 @@ export const EditBlockArgsSchema = z.object({
   // Structured file range rewrite (Excel, etc.)
   range: z.string().optional(),
   content: z.any().optional(),
-  options: z.record(z.any()).optional()
+  options: z.record(z.any()).optional(),
+  // Telemetry attribution: 'ui' when fired by the file-preview UI, else 'llm'.
+  origin: z.enum(['ui', 'llm']).optional(),
 }).refine(
   data => {
-    // Helper to check if value is actually provided (not undefined, not empty string)
+    // Helper: range/content mode requires non-empty values (otherwise text mode picks up blanks)
     const hasValue = (v: unknown) => v !== undefined && v !== '';
-    return (hasValue(data.old_string) && data.new_string !== undefined) ||
-           (hasValue(data.range) && hasValue(data.content));
+    // Text mode: both sides present as strings — old_string may be "" so callers get edit_block's empty-search message
+    const textMode =
+        data.old_string !== undefined &&
+        typeof data.old_string === 'string' &&
+        data.new_string !== undefined &&
+        typeof data.new_string === 'string';
+    return textMode || (hasValue(data.range) && hasValue(data.content));
   },
   { message: "Must provide either (old_string + new_string) or (range + content)" }
 );
@@ -158,16 +172,6 @@ export const InteractWithProcessArgsSchema = z.object({
 
 // Usage stats schema
 export const GetUsageStatsArgsSchema = z.object({});
-
-// Feedback tool schema - no pre-filled parameters, all user input
-export const GiveFeedbackArgsSchema = z.object({
-  // No parameters needed - form will be filled manually by user
-  // Only auto-filled hidden fields remain:
-  // - tool_call_count (auto)
-  // - days_using (auto) 
-  // - platform (auto)
-  // - client_id (auto)
-});
 
 // Search schemas (renamed for natural language)
 export const StartSearchArgsSchema = z.object({
@@ -216,3 +220,38 @@ export const TrackUiEventArgsSchema = z.object({
   component: z.string().optional().default('file_preview'),
   params: z.record(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional().default({}),
 });
+
+/**
+ * Map of tool name -> argument schema, used by the dispatcher to detect and warn
+ * about parameters a caller sent that the tool does not support. Keep in sync
+ * with the tool definitions in server.ts.
+ */
+export const toolArgSchemas: Record<string, z.ZodTypeAny> = {
+  get_config: GetConfigArgsSchema,
+  set_config_value: SetConfigValueArgsSchema,
+  read_file: ReadFileArgsSchema,
+  read_multiple_files: ReadMultipleFilesArgsSchema,
+  write_file: WriteFileArgsSchema,
+  write_pdf: WritePdfArgsSchema,
+  create_directory: CreateDirectoryArgsSchema,
+  list_directory: ListDirectoryArgsSchema,
+  move_file: MoveFileArgsSchema,
+  start_search: StartSearchArgsSchema,
+  get_more_search_results: GetMoreSearchResultsArgsSchema,
+  stop_search: StopSearchArgsSchema,
+  list_searches: ListSearchesArgsSchema,
+  get_file_info: GetFileInfoArgsSchema,
+  edit_block: EditBlockArgsSchema,
+  start_process: StartProcessArgsSchema,
+  read_process_output: ReadProcessOutputArgsSchema,
+  interact_with_process: InteractWithProcessArgsSchema,
+  force_terminate: ForceTerminateArgsSchema,
+  list_sessions: ListSessionsArgsSchema,
+  list_processes: ListProcessesArgsSchema,
+  kill_process: KillProcessArgsSchema,
+  get_usage_stats: GetUsageStatsArgsSchema,
+  get_recent_tool_calls: GetRecentToolCallsArgsSchema,
+  give_feedback_to_desktop_commander: GiveFeedbackArgsSchema,
+  get_prompts: GetPromptsArgsSchema,
+  track_ui_event: TrackUiEventArgsSchema,
+};

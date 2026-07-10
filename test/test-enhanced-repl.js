@@ -1,5 +1,6 @@
 import assert from 'assert';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
+import os from 'os';
 import { startProcess, readProcessOutput, forceTerminate, interactWithProcess } from '../dist/tools/improved-process-tools.js';
 
 /**
@@ -7,19 +8,27 @@ import { startProcess, readProcessOutput, forceTerminate, interactWithProcess } 
  * @returns {string} 'python3' or 'python'
  */
 function getPythonCommand() {
-  try {
-    // Prefer python3 if available
-    execSync('command -v python3', { stdio: 'ignore' });
-    return 'python3';
-  } catch (e) {
-    // Fallback to python
+  const candidates = os.platform() === 'win32'
+    ? [
+        { command: 'python', args: ['--version'], replCommand: 'python -i' },
+        { command: 'py', args: ['-3', '--version'], replCommand: 'py -3 -i' },
+        { command: 'python3', args: ['--version'], replCommand: 'python3 -i' }
+      ]
+    : [
+        { command: 'python3', args: ['--version'], replCommand: 'python3 -i' },
+        { command: 'python', args: ['--version'], replCommand: 'python -i' }
+      ];
+
+  for (const candidate of candidates) {
     try {
-      execSync('command -v python', { stdio: 'ignore' });
-      return 'python';
+      execFileSync(candidate.command, candidate.args, { stdio: 'ignore' });
+      return candidate.replCommand;
     } catch (error) {
-      throw new Error('Neither python3 nor python command is available in the PATH');
+      // Try the next candidate.
     }
   }
+
+  throw new Error('No usable Python interpreter found in PATH');
 }
 
 
@@ -34,11 +43,16 @@ async function testEnhancedREPL() {
 
   // Start Python in interactive mode
   console.log('Starting Python REPL...');
-  const result = await startProcess({
-    command: `${pythonCommand} -i`,
-    timeout_ms: 10000,
-    shell: '/bin/bash'
-  });
+  const startArgs = {
+    command: pythonCommand,
+    timeout_ms: 10000
+  };
+
+  if (os.platform() !== 'win32') {
+    startArgs.shell = '/bin/bash';
+  }
+
+  const result = await startProcess(startArgs);
   
   console.log('Result from start_process:', result);
   

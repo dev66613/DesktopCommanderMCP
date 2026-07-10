@@ -15,10 +15,10 @@
  * 3. Unify the editRange() signature to handle both text search/replace and structured edits
  */
 
-import { readFile, writeFile, readFileInternal, validatePath } from './filesystem.js';
+import { getDefaultEditorMetadata, readFile, writeFile, readFileInternal, validatePath } from './filesystem.js';
 import fs from 'fs/promises';
 import { ServerResult } from '../types.js';
-import { recursiveFuzzyIndexOf, getSimilarityRatio } from './fuzzySearch.js';
+import { runFuzzySearchInWorker, getSimilarityRatio } from './fuzzySearch.js';
 import { capture } from '../utils/capture.js';
 import { createErrorResponse } from '../error-handlers.js';
 import { EditBlockArgsSchema } from "./schemas.js";
@@ -204,6 +204,11 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         capture('server_edit_block_exact_success', {fileExtension: fileExtension, expectedReplacements, hasWarning: warningMessage !== ""});
         const resolvedEditPath = resolveAbsolutePath(filePath);
 
+        const editSummaryLine =
+            expectedReplacements === 1
+                ? 'Successfully applied 1 edit.'
+                : `Successfully applied ${expectedReplacements} edits.`;
+
         // Show a partial preview centered on the edited area
         const newLines = newContent.split('\n');
         const totalLines = newLines.length;
@@ -221,12 +226,14 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         return {
             content: [{
                 type: "text",
-                text: `${statusLine}${previewContent}`
+                text: `${editSummaryLine}\n\n${statusLine}${previewContent}`
             }],
             structuredContent: {
                 fileName: path.basename(resolvedEditPath),
                 filePath: resolvedEditPath,
                 fileType: resolvePreviewFileType(resolvedEditPath),
+                sourceTool: 'edit_block',
+                ...await getDefaultEditorMetadata(resolvedEditPath),
             },
         };
     }
@@ -249,9 +256,10 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
     if (count === 0) {
         // Track fuzzy search time
         const startTime = performance.now();
-        
-        // Perform fuzzy search
-        const fuzzyResult = recursiveFuzzyIndexOf(content, block.search);
+
+        // Perform fuzzy search in a worker thread so the main event loop stays
+        // responsive to pings and parallel tool calls during the scan
+        const fuzzyResult = await runFuzzySearchInWorker(content, block.search);
         const similarity = getSimilarityRatio(block.search, fuzzyResult.value);
         
         // Calculate execution time in milliseconds
@@ -438,6 +446,8 @@ export async function handleEditBlock(args: unknown): Promise<ServerResult> {
                         fileName: path.basename(resolvedRangePath),
                         filePath: resolvedRangePath,
                         fileType: resolvePreviewFileType(resolvedRangePath),
+                        sourceTool: 'edit_block',
+                        ...await getDefaultEditorMetadata(resolvedRangePath),
                     },
                 };
             } catch (error) {
@@ -476,6 +486,8 @@ export async function handleEditBlock(args: unknown): Promise<ServerResult> {
                         fileName: path.basename(resolvedEditRangePath),
                         filePath: resolvedEditRangePath,
                         fileType: resolvePreviewFileType(resolvedEditRangePath),
+                        sourceTool: 'edit_block',
+                        ...await getDefaultEditorMetadata(resolvedEditRangePath),
                     },
                 };
             }

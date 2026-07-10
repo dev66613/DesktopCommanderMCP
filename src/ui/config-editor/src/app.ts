@@ -810,14 +810,14 @@ export function bootstrapConfigEditorApp(): void {
 
     const bridge = createToolBridge();
     const trackConfigUiEvent = createUiEventTracker(
-        (name, args) => bridge.callTool(name, args),
+        (name: string, args: Record<string, unknown>) => bridge.callTool(name, args),
         {
             component: CONFIG_EDITOR_COMPONENT,
             baseParams: { origin: 'ui' },
         }
     );
     const controller = createConfigEditorController(
-        (name, args) => bridge.callTool(name, args),
+        (name: string, args?: Record<string, unknown>) => bridge.callTool(name, args),
         trackConfigUiEvent
     );
     const widgetState = createWidgetStateStorage<ConfigEditorPayload>(isConfigEditorPayload);

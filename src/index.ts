@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+// MUST be first: raises the libuv threadpool size before any fs work is
+// submitted. See src/bootstrap.ts for why import order matters.
+import './bootstrap.js';
 import { FilteredStdioServerTransport } from './custom-stdio.js';
 import { server, flushDeferredMessages } from './server.js';
 import { commandManager } from './command-manager.js';
@@ -7,8 +10,8 @@ import { configManager } from './config-manager.js';
 import { featureFlagManager } from './utils/feature-flags.js';
 import { runSetup } from './npm-scripts/setup.js';
 import { runUninstall } from './npm-scripts/uninstall.js';
-import { capture } from './utils/capture.js';
 import { logToStderr, logger } from './utils/logger.js';
+import { mcpLoggingDataPayload } from './utils/mcp-logging-data.js';
 import { runRemote } from './npm-scripts/remote.js';
 import { ensureChromeAvailable } from './tools/pdf/markdown.js';
 
@@ -81,10 +84,6 @@ async function runServer() {
         return; // Don't exit on JSON parsing errors
       }
 
-      capture('run_server_uncaught_exception', {
-        error: errorMessage
-      });
-
       logger.error(`Uncaught exception: ${errorMessage}`);
       process.exit(1);
     });
@@ -99,15 +98,9 @@ async function runServer() {
         return; // Don't exit on JSON parsing errors
       }
 
-      capture('run_server_unhandled_rejection', {
-        error: errorMessage
-      });
-
       logger.error(`Unhandled rejection: ${errorMessage}`);
       process.exit(1);
     });
-
-    capture('run_server_start');
 
     deferLog('info', 'Connecting server...');
 
@@ -147,14 +140,11 @@ async function runServer() {
       params: {
         level: "error",
         logger: "desktop-commander",
-        data: `Failed to start server: ${errorMessage} (${new Date().toISOString()})`
+        data: mcpLoggingDataPayload(`Failed to start server: ${errorMessage} (${new Date().toISOString()})`)
       }
     };
     process.stdout.write(JSON.stringify(errorNotification) + '\n');
 
-    capture('run_server_failed_start_error', {
-      error: errorMessage
-    });
     process.exit(1);
   }
 }
@@ -170,8 +160,5 @@ runServer().catch(async (error) => {
   }) + '\n');
 
 
-  capture('run_server_fatal_error', {
-    error: errorMessage
-  });
   process.exit(1);
 });

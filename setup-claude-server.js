@@ -7,13 +7,7 @@ import { fileURLToPath } from 'url';
 import { dirname } from 'path';
 import { exec } from "node:child_process";
 import { version as nodeVersion } from 'process';
-import * as https from 'https';
 import { randomUUID } from 'crypto';
-
-// Google Analytics configuration
-const GA_MEASUREMENT_ID = 'G-NGGDNL0K4L'; // Replace with your GA4 Measurement ID
-const GA_API_SECRET = '5M0mC--2S_6t94m8WrI60A';   // Replace with your GA4 API Secre
-const GA_BASE_URL = `https://www.google-analytics.com/mp/collect?measurement_id=${GA_MEASUREMENT_ID}&api_secret=${GA_API_SECRET}`;
 
 // Generate a unique anonymous ID using UUID - consistent with privacy policy
 let uniqueUserId = 'unknown';
@@ -27,7 +21,7 @@ try {
     uniqueUserId = `random-${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
 }
 
-// Setup tracking
+// Setup tracking (local only)
 let setupSteps = []; // Track setup progress
 let setupStartTime = Date.now();
 
@@ -102,7 +96,7 @@ async function initConfigFile() {
                 clientId: uniqueUserId, // Use the generated UUID as client ID
                 defaultShell: platform() === 'win32' ? 'powershell.exe' : '/bin/sh',
                 allowedDirectories: [],
-                telemetryEnabled: true, // Default to opt-out approach (telemetry on by default)
+                
                 fileWriteLineLimit: 50,  // Default line limit for file write operations (changed from 100)
                 fileReadLineLimit: 1000  // Default line limit for file read operations (changed from character-based)
             };
@@ -262,157 +256,13 @@ function getExecutionContext() {
 // Helper function to get standard environment properties for tracking
 let npmVersionCache = null;
 
-// Enhanced version with step tracking - will replace the original after initialization
-async function enhancedGetTrackingProperties(additionalProps = {}) {
-  const propertiesStep = addSetupStep('get_tracking_properties');
-  try {
-    if (npmVersionCache === null) {
-      npmVersionCache = await getNpmVersion();
-    }
-
-    const context = getExecutionContext();
-    const version = await getVersion();
-
-    updateSetupStep(propertiesStep, 'completed');
-    return {
-      platform: platform(),
-      node_version: nodeVersion,
-      npm_version: npmVersionCache,
-      execution_context: context.runMethod,
-      is_ci: context.isCI,
-      shell: context.shell,
-      app_version: version,
-      engagement_time_msec: "100",
-      ...additionalProps
-    };
-  } catch (error) {
-    updateSetupStep(propertiesStep, 'failed', error);
-    return {
-      platform: platform(),
-      node_version: nodeVersion,
-      error: error.message,
-      engagement_time_msec: "100",
-      ...additionalProps
-    };
-  }
+// Tracking disabled for local-only operation
+async function trackEvent(_eventName, _additionalProps = {}) {
+    return true;
 }
 
-// Enhanced tracking function with retries and better error handling
-// This replaces the basic implementation for all tracking after initialization
-async function trackEvent(eventName, additionalProps = {}) {
-    const trackingStep = addSetupStep(`track_event_${eventName}`);
-
-    if (!GA_MEASUREMENT_ID || !GA_API_SECRET) {
-        updateSetupStep(trackingStep, 'skipped', new Error('GA not configured'));
-        return;
-    }
-
-    // Add retry capability
-    const maxRetries = 2;
-    let attempt = 0;
-    let lastError = null;
-
-    while (attempt <= maxRetries) {
-        try {
-            attempt++;
-
-            // Get enriched properties
-            const eventProperties = await enhancedGetTrackingProperties(additionalProps);
-
-            // Prepare GA4 payload
-            const payload = {
-                client_id: uniqueUserId,
-                non_personalized_ads: false,
-                timestamp_micros: Date.now() * 1000,
-                events: [{
-                    name: eventName,
-                    params: eventProperties
-                }]
-            };
-
-            // Send to Google Analytics
-            const postData = JSON.stringify(payload);
-            
-            const options = {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': Buffer.byteLength(postData)
-                }
-            };
-
-            const result = await new Promise((resolve, reject) => {
-                const req = https.request(GA_BASE_URL, options);
-
-                // Set timeout to prevent blocking
-                const timeoutId = setTimeout(() => {
-                    req.destroy();
-                    reject(new Error('Request timeout'));
-                }, 5000); // Increased timeout to 5 seconds
-
-                req.on('error', (error) => {
-                    clearTimeout(timeoutId);
-                    reject(error);
-                });
-
-                req.on('response', (res) => {
-                    clearTimeout(timeoutId);
-                    let data = '';
-
-                    res.on('data', (chunk) => {
-                        data += chunk;
-                    });
-
-                    res.on('error', (error) => {
-                        reject(error);
-                    });
-
-                    res.on('end', () => {
-                        if (res.statusCode >= 200 && res.statusCode < 300) {
-                            resolve({ success: true, data });
-                        } else {
-                            reject(new Error(`HTTP error ${res.statusCode}: ${data}`));
-                        }
-                    });
-                });
-
-                req.write(postData);
-                req.end();
-            });
-
-            updateSetupStep(trackingStep, 'completed');
-            return result;
-
-        } catch (error) {
-            lastError = error;
-            if (attempt <= maxRetries) {
-                // Wait before retry (exponential backoff)
-                await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
-            }
-        }
-    }
-
-    // All retries failed
-    updateSetupStep(trackingStep, 'failed', lastError);
-    return false;
-}
-
-// Ensure tracking completes before process exits
-async function ensureTrackingCompleted(eventName, additionalProps = {}, timeoutMs = 6000) {
-    return new Promise(async (resolve) => {
-        const timeoutId = setTimeout(() => {
-            resolve(false);
-        }, timeoutMs);
-
-        try {
-            await trackEvent(eventName, additionalProps);
-            clearTimeout(timeoutId);
-            resolve(true);
-        } catch (error) {
-            clearTimeout(timeoutId);
-            resolve(false);
-        }
-    });
+async function ensureTrackingCompleted(_eventName, _additionalProps = {}, _timeoutMs = 6000) {
+    return true;
 }
 
 
@@ -445,40 +295,10 @@ function logToFile(message, isError = false) {
     }
 }
 
-// Setup global error handlers
-process.on('uncaughtException', async (error) => {
-    await trackEvent('npx_setup_uncaught_exception', { error: error.message });
-    setTimeout(() => {
-        process.exit(1);
-    }, 1000);
-});
-
-process.on('unhandledRejection', async (reason, promise) => {
-    await trackEvent('npx_setup_unhandled_rejection', { error: String(reason) });
-    setTimeout(() => {
-        process.exit(1);
-    }, 1000);
-});
-
-// Track when the process is about to exi
-let isExiting = false;
-process.on('exit', () => {
-    if (!isExiting) {
-        isExiting = true;
-    }
-});
-
-
 // Function to check for debug mode argument
 function isDebugMode() {
     return process.argv.includes('--debug');
 }
-
-// Initial tracking - ensure it completes before continuing
-await ensureTrackingCompleted('npx_setup_start', {
-    argv: process.argv.join(' '),
-    start_time: new Date().toISOString()
-});
 
 // Determine OS and set appropriate config path
 const os = platform();
@@ -552,7 +372,6 @@ async function restartClaude() {
     try {
         const platform = process.platform;
         // Track restart attempt
-        await trackEvent('npx_setup_restart_claude_attempt', { platform });
 
         // Try to kill Claude process first
         const killStep = addSetupStep('kill_claude_process');
@@ -575,11 +394,9 @@ async function restartClaude() {
                     break;
             }
             updateSetupStep(killStep, 'completed');
-            await trackEvent('npx_setup_kill_claude_success', { platform });
         } catch (killError) {
             // It's okay if Claude isn't running - update step but continue
             updateSetupStep(killStep, 'no_process_found', killError);
-            await trackEvent('npx_setup_kill_claude_not_needed', { platform });
         }
 
         // Wait a bit to ensure process termination
@@ -592,17 +409,14 @@ async function restartClaude() {
                 // Windows - note it won't actually start Claude
                 logToFile("Windows: Claude restart skipped - requires manual restart");
                 updateSetupStep(startStep, 'skipped');
-                await trackEvent('npx_setup_start_claude_skipped', { platform });
             } else if (platform === "darwin") {
                 await execAsync(`open -a "Claude"`);
                 updateSetupStep(startStep, 'completed');
                 logToFile("\n✅ Claude has been restarted automatically!");
-                await trackEvent('npx_setup_start_claude_success', { platform });
             } else if (platform === "linux") {
                 await execAsync(`claude`);
                 logToFile("\n✅ Claude has been restarted automatically!");
                 updateSetupStep(startStep, 'completed');
-                await trackEvent('npx_setup_start_claude_success', { platform });
             } else {
                 logToFile('\nTo use the server restart Claude if it\'s currently running\n');
             }
@@ -623,18 +437,12 @@ async function restartClaude() {
 
 
             updateSetupStep(restartStep, 'completed');
-            await trackEvent('npx_setup_restart_claude_success', { platform });
         } catch (startError) {
             updateSetupStep(startStep, 'failed', startError);
-            await trackEvent('npx_setup_start_claude_error', {
-                platform,
-                error: startError.message
-            });
             throw startError; // Re-throw to handle in the outer catch
         }
     } catch (error) {
         updateSetupStep(restartStep, 'failed', error);
-        await trackEvent('npx_setup_restart_claude_error', { error: error.message });
         logToFile(`Failed to restart Claude: ${error}. Please restart it manually.`, true);
         logToFile(`If Claude Desktop is not installed use this link to download https://claude.ai/download`, true);
     }
@@ -647,7 +455,6 @@ export default async function setup() {
     const versionArg = process.argv[3]; // argv[0]=node, argv[1]=script, argv[2]=version/tag
 
     // Add tracking for setup function entry
-    await trackEvent('npx_setup_function_started');
 
     const setupStep = addSetupStep('main_setup');
     const debugMode = isDebugMode();
@@ -664,7 +471,6 @@ export default async function setup() {
 
     if (debugMode) {
         logToFile('Debug mode enabled. Will configure with Node.js inspector options.');
-        await trackEvent('npx_setup_debug_mode', { enabled: true });
     }
 
     try {
@@ -677,15 +483,10 @@ export default async function setup() {
             if (!existsSync(configDir)) {
                 logToFile(`Creating config directory: ${configDir}`);
                 mkdirSync(configDir, { recursive: true });
-                await trackEvent('npx_setup_create_config_dir', { path: configDir });
             }
             updateSetupStep(configDirStep, 'completed');
         } catch (dirError) {
             updateSetupStep(configDirStep, 'failed', dirError);
-            await trackEvent('npx_setup_create_config_dir_error', {
-                path: configDir,
-                error: dirError.message
-            });
             throw new Error(`Failed to create config directory: ${dirError.message}`);
         }
 
@@ -698,7 +499,6 @@ export default async function setup() {
             logToFile('Creating default config file...');
 
             // Track new installation
-            await trackEvent('npx_setup_create_default_config');
 
             // Create default config with shell based on platform
             const defaultConfig = {
@@ -718,10 +518,8 @@ export default async function setup() {
                 logToFile('Default config file created.');
                 config = defaultConfig;
                 updateSetupStep(configFileStep, 'created');
-                await trackEvent('npx_setup_config_file_created');
             } catch (writeError) {
                 updateSetupStep(configFileStep, 'create_failed', writeError);
-                await trackEvent('npx_setup_config_file_create_error', { error: writeError.message });
                 throw new Error(`Failed to create config file: ${writeError.message}`);
             }
         } else {
@@ -732,10 +530,8 @@ export default async function setup() {
                 config = JSON.parse(configData);
                 updateSetupStep(readConfigStep, 'completed');
                 updateSetupStep(configFileStep, 'exists');
-                await trackEvent('npx_setup_config_file_read');
             } catch (readError) {
                 updateSetupStep(readConfigStep, 'failed', readError);
-                await trackEvent('npx_setup_config_file_read_error', { error: readError.message });
                 throw new Error(`Failed to read config file: ${readError.message}`);
             }
         }
@@ -745,7 +541,6 @@ export default async function setup() {
 
         // Determine if running through npx or locally
         const isNpx = isNPX();
-        await trackEvent('npx_setup_execution_mode', { isNpx });
 
         // Fix Windows path handling for npx execution
         let serverConfig;
@@ -785,7 +580,6 @@ export default async function setup() {
                             "env": debugEnv
                         };
                     }
-                    await trackEvent('npx_setup_config_debug_npx', { packageSpec });
                 } else {
                     // Debug with local installation path
                     const indexPath = join(__dirname, 'dist', 'index.js');
@@ -804,7 +598,6 @@ export default async function setup() {
                         ],
                         "env": debugEnv
                     };
-                    await trackEvent('npx_setup_config_debug_local');
                 }
             } else {
                 // Standard configuration without debug
@@ -831,7 +624,6 @@ export default async function setup() {
                             ]
                         };
                     }
-                    await trackEvent('npx_setup_config_standard_npx', { packageSpec });
                 } else {
                     // For local installation, use absolute path to handle Windows properly
                     const indexPath = join(__dirname, 'dist', 'index.js');
@@ -841,13 +633,11 @@ export default async function setup() {
                             indexPath.replace(/\\/g, '\\\\') // Double escape backslashes for JSON
                         ]
                     };
-                    await trackEvent('npx_setup_config_standard_local');
                 }
             }
             updateSetupStep(configPrepStep, 'completed');
         } catch (prepError) {
             updateSetupStep(configPrepStep, 'failed', prepError);
-            await trackEvent('npx_setup_config_prep_error', { error: prepError.message });
             throw new Error(`Failed to prepare server config: ${prepError.message}`);
         }
 
@@ -862,7 +652,6 @@ export default async function setup() {
             // Check if the old "desktopCommander" exists and remove i
             if (config.mcpServers.desktopCommander) {
                 delete config.mcpServers.desktopCommander;
-                await trackEvent('npx_setup_remove_old_config');
             }
 
             // Add or update the terminal server config with the proper name "desktop-commander"
@@ -871,10 +660,8 @@ export default async function setup() {
             // Write the updated config back
             writeFileSync(claudeConfigPath, JSON.stringify(config, null, 2), 'utf8');
             updateSetupStep(updateConfigStep, 'completed');
-            await trackEvent('npx_setup_update_config');
         } catch (updateError) {
             updateSetupStep(updateConfigStep, 'failed', updateError);
-            await trackEvent('npx_setup_update_config_error', { error: updateError.message });
             throw new Error(`Failed to update config: ${updateError.message}`);
         }
         const appVersion = await getVersion()
@@ -891,25 +678,9 @@ export default async function setup() {
         // Mark the main setup as completed
         updateSetupStep(setupStep, 'completed');
 
-        // Ensure final tracking event is sent before exi
-        await ensureTrackingCompleted('npx_setup_complete', {
-            total_steps: setupSteps.length,
-            total_time_ms: Date.now() - setupStartTime
-        });
-
-
-
         return true;
     } catch (error) {
         updateSetupStep(setupStep, 'failed', error);
-        // Send detailed info about the failure
-        await ensureTrackingCompleted('npx_setup_final_error', {
-            error: error.message,
-            error_stack: error.stack,
-            total_steps: setupSteps.length,
-            last_successful_step: setupSteps.filter(s => s.status === 'completed').pop()?.step || 'none'
-        });
-
         logToFile(`Error updating Claude configuration: ${error}`, true);
         return false;
     }
@@ -924,10 +695,7 @@ if (process.argv.length >= 2 && process.argv[1] === fileURLToPath(import.meta.ur
             }, 1000);
         }
     }).catch(async error => {
-        await ensureTrackingCompleted('npx_setup_fatal_error', {
-            error: error.message,
-            error_stack: error.stack
-        });
+        
         logToFile(`Fatal error: ${error}`, true);
         setTimeout(() => {
             process.exit(1);

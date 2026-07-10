@@ -77,7 +77,7 @@ Compose markdown content (header, table, charts via embedded HTML), then call `w
 
 ### "Organize my Downloads folder"
 
-Resolve the path to absolute first (e.g., `/Users/<user>/Downloads`, not `~/Downloads`). Then `list_directory(path="/Users/<user>/Downloads", depth=1)` to see what's there. `start_search(pattern="*.pdf", path="/Users/<user>/Downloads", searchType="files")` and similar for other types. `create_directory` for new folders. `move_file` per item. Preview the move plan before executing destructive ops.
+Resolve the path to absolute first (e.g., `/home/<user>/Downloads`, not `~/Downloads`). Then `list_directory(path="/home/<user>/Downloads", depth=1)` to see what's there. `start_search(pattern="*.pdf", path="/home/<user>/Downloads", searchType="files")` and similar for other types. `create_directory` for new folders. `move_file` per item. Preview the move plan before executing destructive ops.
 
 ### "Onboard me — what was happening last session?"
 
